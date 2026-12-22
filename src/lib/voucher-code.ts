@@ -18,11 +18,14 @@ const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 function secret() {
   // Der Webhook-Secret ist serverseitig und stabil. Ohne ihn wäre der Code aus
   // der Session-ID ableitbar und damit fälschbar.
-  return (
-    process.env.STRIPE_WEBHOOK_SECRET ||
-    process.env.STRIPE_SECRET_KEY ||
-    "r-art-fallback"
-  );
+  const value =
+    process.env.STRIPE_WEBHOOK_SECRET || process.env.STRIPE_SECRET_KEY;
+
+  // Kein fester Ersatzwert: Der stünde im Quelltext, und mit ihm ließen sich
+  // gültig aussehende Codes selbst berechnen.
+  if (!value) throw new Error("Kein Schlüssel für Gutscheincodes hinterlegt.");
+
+  return value;
 }
 
 function digest(sessionId: string) {

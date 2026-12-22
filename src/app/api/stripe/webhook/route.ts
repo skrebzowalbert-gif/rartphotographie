@@ -2,7 +2,13 @@ import Stripe from "stripe";
 import { emailShell, escapeHtml, formatValue, getResendConfig, row } from "@/lib/email";
 import { formatEuro } from "@/lib/vouchers";
 import { formatGermanDate } from "@/lib/voucher-code";
-import { getStripe, toVoucherOrder, type VoucherOrder } from "@/lib/voucher-order";
+import {
+  getStripe,
+  retrieveVoucherSession,
+  toVoucherOrder,
+  voucherRejection,
+  type VoucherOrder,
+} from "@/lib/voucher-order";
 import { buildVoucherPdf } from "@/lib/voucher-pdf";
 import { siteUrl } from "@/lib/site";
 
@@ -18,8 +24,18 @@ const PROCESSED_FLAG = "voucherIssuedAt";
  * verloren – nie aber geht eine doppelt raus. Der Käufer kommt trotzdem an
  * seinen Gutschein, weil die Erfolgsseite ihn direkt zum Download anbietet.
  */
-async function claimOrder(stripe: Stripe, session: Stripe.Checkout.Session) {
-  const now = new Date().toISOString();
+async function claimOrder(
+  stripe: Stripe,
+  session: Stripe.Checkout.Session,
+  order: VoucherOrder
+) {
+  // Code und Bestellnummer landen mit in Stripe. Damit lässt sich ein
+  // vorgelegter Gutschein im Stripe-Dashboard über die Suche nachprüfen.
+  const mark = {
+    [PROCESSED_FLAG]: new Date().toISOString(),
+    voucherCode: order.code,
+    orderNumber: order.orderNumber,
+  };
 
   const paymentIntentId =
     typeof session.payment_intent === "string"
@@ -41,7 +57,7 @@ async function claimOrder(stripe: Stripe, session: Stripe.Checkout.Session) {
     }
 
     await stripe.paymentIntents.update(paymentIntentId, {
-      metadata: { ...intent.metadata, [PROCESSED_FLAG]: now },
+      metadata: mark,
     });
 
     return { alreadyProcessed: false as const };
@@ -57,7 +73,7 @@ async function claimOrder(stripe: Stripe, session: Stripe.Checkout.Session) {
   }
 
   await stripe.checkout.sessions.update(session.id, {
-    metadata: { ...(fresh.metadata || {}), [PROCESSED_FLAG]: now },
+    metadata: mark,
   });
 
   return { alreadyProcessed: false as const };
@@ -207,14 +223,37 @@ export async function POST(req: Request) {
     return Response.json({ error: "Signatur ungültig." }, { status: 400 });
   }
 
-  if (event.type !== "checkout.session.completed") {
+  // "completed" heißt nur, dass der Bezahlvorgang abgeschickt wurde. Bei
+  // verzögerten Zahlungsarten (z. B. SEPA) kommt das Geld erst später – dann
+  // meldet Stripe "async_payment_succeeded".
+  if (
+    event.type !== "checkout.session.completed" &&
+    event.type !== "checkout.session.async_payment_succeeded"
+  ) {
     return Response.json({ received: true });
   }
 
-  const session = event.data.object as Stripe.Checkout.Session;
+  let session: Stripe.Checkout.Session = event.data.object;
+  let order: VoucherOrder;
 
   try {
-    const { alreadyProcessed } = await claimOrder(stripe, session);
+    // Erst der Inhalt des Ereignisses, dann der aktuelle Stand bei Stripe. Die
+    // erste Prüfung spart bei Testereignissen den Abruf, der mit einem
+    // Live-Schlüssel ohnehin scheitern und endlose Neuzustellungen auslösen würde.
+    let rejection = voucherRejection(session);
+
+    if (!rejection) {
+      session = await retrieveVoucherSession(stripe, session.id);
+      rejection = voucherRejection(session);
+    }
+
+    if (rejection) {
+      console.warn("[webhook] Kein Gutschein ausgestellt:", rejection, session.id);
+      return Response.json({ received: true, skipped: true });
+    }
+
+    order = toVoucherOrder(session);
+    const { alreadyProcessed } = await claimOrder(stripe, session, order);
 
     if (alreadyProcessed) {
       console.info(
@@ -230,7 +269,6 @@ export async function POST(req: Request) {
     return Response.json({ error: "Bitte erneut zustellen." }, { status: 500 });
   }
 
-  const order = toVoucherOrder(session);
   const paidAt = new Intl.DateTimeFormat("de-DE", {
     dateStyle: "medium",
     timeStyle: "short",

@@ -164,7 +164,7 @@ export default function VoucherCheckout({ promotion }: VoucherCheckoutProps) {
         zustellung: form.delivery,
       });
 
-      window.location.href = data.url;
+      window.location.assign(data.url);
     } catch (error) {
       setStatus({
         type: "error",

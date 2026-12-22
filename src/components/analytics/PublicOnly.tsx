@@ -24,7 +24,13 @@ export default function PublicOnly({
 
   // "/galerie" ohne Weiteres ist die öffentliche Portfolio-Seite und bleibt
   // gemessen; nur "/galerie/<slug>" ist eine Kundengalerie.
-  if (pathname.startsWith("/galerie/") || pathname.startsWith("/admin")) {
+  // Die Erfolgsseite des Gutscheinkaufs trägt die Stripe-Session in der Adresse.
+  // Wer sie kennt, kann den Gutschein herunterladen – sie geht niemanden etwas an.
+  if (
+    pathname.startsWith("/galerie/") ||
+    pathname.startsWith("/admin") ||
+    pathname.startsWith("/gutscheine/erfolg")
+  ) {
     return null;
   }
 

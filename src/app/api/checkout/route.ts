@@ -1,7 +1,11 @@
-import Stripe from "stripe";
 import { clean } from "@/lib/email";
 import { calculateVoucherDiscount, getVoucherDiscountPromotion } from "@/lib/promotions";
 import { siteUrl } from "@/lib/site";
+import {
+  getStripe,
+  isTestKeyInProduction,
+  VOUCHER_ID,
+} from "@/lib/voucher-order";
 import { formatEuro } from "@/lib/vouchers";
 import { getActivePromotions } from "@/sanity/queries";
 
@@ -26,13 +30,13 @@ type CheckoutPayload = {
   acceptedTerms?: boolean;
 };
 
-function getStripe() {
-  if (!process.env.STRIPE_SECRET_KEY) {
-    return null;
-  }
+const MIN_CENTS = 5_000;
+/** Obergrenze gegen Tippfehler und Missbrauch mit gestohlenen Karten. */
+const MAX_CENTS = 500_000;
 
-  return new Stripe(process.env.STRIPE_SECRET_KEY);
-}
+const UNAVAILABLE =
+  "Der Online-Kauf ist gerade nicht möglich. Es wurde nichts abgebucht. " +
+  "Bitte melde dich kurz über die Kontaktseite, dann bekommst du deinen Gutschein direkt von Regina.";
 
 function metadataValue(value: string) {
   return value.slice(0, 500);
@@ -53,12 +57,24 @@ export async function POST(req: Request) {
     // Digitaler Versand ist der Standard. Post nur, wenn ausdrücklich gewählt.
     const delivery = body.delivery === "post" ? "post" : "email";
 
-    const amount = Number(voucherCustomAmount.replace(",", "."));
+    // Nur schlichte Beträge. Number() allein nähme auch "1e5" oder "0x100" an.
+    const amount = /^\d{1,6}([.,]\d{0,2})?$/.test(voucherCustomAmount)
+      ? Number(voucherCustomAmount.replace(",", "."))
+      : NaN;
     const voucherAmount = Math.round(amount * 100);
 
-    if (!voucherCustomAmount || Number.isNaN(amount) || voucherAmount < 5000) {
+    if (!voucherCustomAmount || Number.isNaN(amount) || voucherAmount < MIN_CENTS) {
       return Response.json(
         { error: "Bitte gib einen Gutscheinbetrag ab 50 € ein." },
+        { status: 400 }
+      );
+    }
+
+    if (voucherAmount > MAX_CENTS) {
+      return Response.json(
+        {
+          error: `Online sind Gutscheine bis ${formatEuro(MAX_CENTS)} möglich. Für höhere Beträge melde dich bitte direkt.`,
+        },
         { status: 400 }
       );
     }
@@ -112,11 +128,13 @@ export async function POST(req: Request) {
 
     const stripe = getStripe();
 
-    if (!stripe) {
-      return Response.json(
-        { error: "Checkout ist noch nicht vollständig konfiguriert." },
-        { status: 500 }
+    // Ein Testschlüssel auf der öffentlichen Website heißt: Echte Karten werden
+    // abgelehnt, erfundene angenommen. Dann lieber gar nicht verkaufen.
+    if (!stripe || isTestKeyInProduction()) {
+      console.error(
+        "[checkout] KEIN VERKAUF MÖGLICH: STRIPE_SECRET_KEY fehlt oder ist kein Live-Schlüssel (sk_live_…)."
       );
+      return Response.json({ error: UNAVAILABLE }, { status: 503 });
     }
 
     /*
@@ -170,7 +188,7 @@ export async function POST(req: Request) {
         },
       ],
       metadata: {
-        voucherId: "wert-custom",
+        voucherId: VOUCHER_ID,
         voucherName,
         amount: String(paymentAmount),
         voucherAmount: String(voucherAmount),
@@ -193,7 +211,7 @@ export async function POST(req: Request) {
       },
       payment_intent_data: {
         metadata: {
-          voucherId: "wert-custom",
+          voucherId: VOUCHER_ID,
           voucherName,
           amount: String(paymentAmount),
           voucherAmount: String(voucherAmount),
@@ -225,7 +243,8 @@ export async function POST(req: Request) {
     }
 
     return Response.json({ url: session.url });
-  } catch {
+  } catch (error) {
+    console.error("[checkout] Checkout fehlgeschlagen:", error);
     return Response.json(
       { error: "Checkout konnte nicht gestartet werden." },
       { status: 500 }
